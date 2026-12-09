@@ -23,6 +23,16 @@
                 {% if candidate.is_winner %}<span class="badge bg-success align-middle fs-6">Winner</span>{% endif %}</h3>
             {% if candidate.party %}<a class="fw-bold text-decoration-none" style="color:#5e35b1;" href="/party?year={{ year }}&name={{ candidate.party | urlencode }}">{{ candidate.party }}</a>{% endif %}
             <div class="text-muted">{{ candidate.group }} · {{ candidate.religion }} · {{ candidate.district }} · {{ year }}</div>
+            {% if candidate.camp %}
+            <div class="small mt-1"><span class="text-muted">Camp:</span> <b>{{ candidate.camp | camp_name }}</b>
+                {% if candidate.camp_basis %}<span class="text-muted">({{ candidate.camp_basis }})</span>{% endif %}</div>
+            {% endif %}
+            {% if candidate.bloc or candidate.bloc_note %}
+            <div class="small mt-1"><span class="text-muted">Parliamentary bloc:</span>
+                {% if candidate.bloc %}<b>{{ candidate.bloc }}</b> <span class="text-muted">(3 June 2022)</span>{% endif %}
+                {% if candidate.bloc_note %}<div class="text-muted">{{ candidate.bloc_note }}</div>{% endif %}
+            </div>
+            {% endif %}
         </div>
         <a href="{{ '/region/' ~ slug ~ '?year=' ~ year if slug else '/' }}" class="btn btn-outline-dark">← Back</a>
     </div>

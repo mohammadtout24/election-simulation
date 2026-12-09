@@ -20,6 +20,20 @@
         th { white-space:nowrap; }
         .party-link { color:#5e35b1; text-decoration:none; }
         .party-link:hover { text-decoration:underline; }
+        .camp-bar { position:relative; display:flex; height:42px; border-radius:10px; overflow:hidden; background:#eceff1; }
+        .camp-bar > div { display:flex; align-items:center; justify-content:center; color:#fff; font-weight:800; font-size:0.95rem; white-space:nowrap; overflow:hidden; }
+        .camp-majority { position:absolute; top:-6px; bottom:-6px; border-left:2px dashed #212529; }
+        .camp-majority span { position:absolute; top:-20px; left:4px; font-size:0.72rem; color:#212529; white-space:nowrap; }
+        .camp-card { border:0; border-radius:14px; border-top:5px solid var(--camp); box-shadow:0 4px 16px rgba(0,0,0,0.07); }
+        .camp-card .metric { color:var(--camp); }
+        .camp-chip { display:inline-block; margin:2px; padding:2px 9px; border-radius:999px; font-size:0.78rem; background:#f1f3f5; color:#212529; text-decoration:none; }
+        .camp-chip b { color:var(--camp); }
+        .camp-pill { display:inline-block; padding:1px 9px; border-radius:999px; color:#fff; font-size:0.75rem; font-weight:700; white-space:nowrap; }
+        .camp-8 { background:{{ CAMP_COLORS['8 آذار'] }}; } .camp-14 { background:{{ CAMP_COLORS['14 آذار'] }}; }
+        .bar-link .nsewdrag { cursor: pointer !important; }  /* hovering a party bar */
+        .seat-cell { cursor: pointer; }
+        .seat-cell:hover, .seat-cell.active { background: #eef2ff; text-decoration: underline; }
+        .seat-winners { padding: 14px 16px; background: #fafbfd; }
     </style>
 </head>
 <body>
@@ -40,25 +54,99 @@
     <div class="alert alert-warning">No political-party data is available for {{ current_year }}.</div>
     {% else %}
 
-    <div class="row g-3 mb-3">
-        <div class="col-6 col-md-3"><div class="card summary-card h-100 text-center"><div class="card-body">
-            <div class="metric">{{ coverage.parties }}</div><div class="text-muted small">Parties / affiliations</div></div></div></div>
-        <div class="col-6 col-md-3"><div class="card summary-card h-100 text-center"><div class="card-body">
-            <div class="metric">{{ coverage.candidates_known }} <span class="fs-6 text-muted">/ {{ coverage.candidates_total }}</span></div>
-            <div class="text-muted small">Candidates with a known party ({{ coverage.candidates_pct }}%)</div></div></div></div>
-        <div class="col-6 col-md-3"><div class="card summary-card h-100 text-center"><div class="card-body">
-            <div class="metric">{{ coverage.votes_pct }}%</div>
-            <div class="text-muted small">Of candidate votes covered ({{ "{:,}".format(coverage.votes_known) }})</div></div></div></div>
-        <div class="col-6 col-md-3"><div class="card summary-card h-100 text-center"><div class="card-body">
-            <div class="metric">{{ coverage.seats_known }} <span class="fs-6 text-muted">/ {{ coverage.seats_total }}</span></div>
-            <div class="text-muted small">Seats won by candidates with a known party</div></div></div></div>
+    {% if camp_view.has_data %}
+    <div class="card table-card mb-4">
+        <div class="card-header bg-white fw-bold">Pro-resistance vs Sovereignty</div>
+        <div class="card-body">
+            <div class="small text-muted mb-4">Seats in parliament ({{ camp_view.seats_total }})</div>
+            <div class="position-relative mb-2">
+                <div class="camp-bar">
+                    {% for r in camp_view.rows if r.seats %}
+                    <div style="width: {{ r.seat_share }}%; background: {{ r.color }};" title="{{ r.title }}: {{ r.seats }} seats">{{ r.seats }}</div>
+                    {% endfor %}
+                </div>
+                <div class="camp-majority" style="left: {{ (camp_view.majority / camp_view.seats_total * 100) | round(2) if camp_view.seats_total else 50 }}%;"><span>Majority: {{ camp_view.majority }}</span></div>
+            </div>
+            <div class="row g-3 mt-2">
+                {% for r in camp_view.rows %}
+                <div class="col-md-4">
+                    <div class="card camp-card h-100" style="--camp: {{ r.color }};">
+                        <div class="card-body">
+                            <div class="fw-bold mb-2"><bdi>{{ r.title }}</bdi></div>
+                            <div class="d-flex gap-4 mb-2">
+                                <div><div class="metric">{{ r.seats }}</div><div class="text-muted small">Seats ({{ r.seat_share }}%)</div></div>
+                                <div><div class="metric">{{ r.vote_share }}%</div><div class="text-muted small">Of votes ({{ "{:,}".format(r.votes) }})</div></div>
+                                <div><div class="metric">{{ r.candidates }}</div><div class="text-muted small">Candidates</div></div>
+                            </div>
+                            {% if r.parties %}
+                            <div class="small text-muted mb-1">Seats by party</div>
+                            <div>{% for name, n in r.parties %}{% if name == 'Unknown' %}<span class="camp-chip">No party · <b>{{ n }}</b></span>{% else %}<a class="camp-chip" href="/party?year={{ current_year }}&name={{ name | urlencode }}">{{ name }} · <b>{{ n }}</b></a>{% endif %}{% endfor %}</div>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            <div class="small text-muted mt-3">Each candidate is counted in their own camp: by party, or for independents by the list they ran on.</div>
+        </div>
+        {% if camp_view.districts %}
+        <div class="table-responsive border-top">
+            <table class="table table-sm table-hover align-middle mb-0 text-center">
+                <thead class="table-light">
+                    <tr><th class="text-start">Seats by district</th>{% for d in camp_view.districts %}<th>{{ d }}</th>{% endfor %}<th>Total</th></tr>
+                </thead>
+                <tbody>
+                    {% for r in camp_view.rows %}{% set ri = loop.index0 %}
+                    <tr>
+                        <td class="text-start fw-bold {{ 'seat-cell' if r.seats }}" data-row="{{ ri }}" {% if r.seats %}title="Show the winners"{% endif %} style="color: {{ r.color }};"><bdi>{{ r.title }}</bdi></td>
+                        {% for d in camp_view.districts %}{% set s = r.districts.get(d, 0) %}
+                        {% if s %}<td class="seat-cell" data-row="{{ ri }}" data-district="{{ d }}" title="Show the winners" style="font-weight:700; color: {{ r.color }};">{{ s }}</td>
+                        {% else %}<td class="zero-cell">·</td>{% endif %}
+                        {% endfor %}
+                        <td class="fw-bold {{ 'seat-cell' if r.seats }}" data-row="{{ ri }}" title="Show the winners">{{ r.seats }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <div id="seatWinners" class="seat-winners border-top d-none">
+            <div class="d-flex align-items-center mb-2">
+                <div class="fw-bold" id="seatWinnersTitle"></div>
+                <button type="button" class="btn-close ms-auto" aria-label="Close" id="seatWinnersClose"></button>
+            </div>
+            <div class="d-flex flex-wrap align-items-end gap-2 mb-2">
+                <div><label class="form-label small text-muted mb-0" for="swSort">Sort by</label>
+                    <select id="swSort" class="form-select form-select-sm">
+                        <option value="party" selected>Party</option><option value="district">District</option><option value="sect">Sect</option>
+                    </select></div>
+                <div><label class="form-label small text-muted mb-0" for="swParty">Party</label>
+                    <select id="swParty" class="form-select form-select-sm sw-filter" data-key="party"></select></div>
+                <div><label class="form-label small text-muted mb-0" for="swDistrict">District</label>
+                    <select id="swDistrict" class="form-select form-select-sm sw-filter" data-key="district"></select></div>
+                <div><label class="form-label small text-muted mb-0" for="swSect">Sect</label>
+                    <select id="swSect" class="form-select form-select-sm sw-filter" data-key="sect"></select></div>
+                <button type="button" id="swReset" class="btn btn-sm btn-outline-secondary">Reset</button>
+                <div class="small text-muted ms-auto" id="swCount"></div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-sm align-middle mb-0">
+                    <thead class="table-light"><tr><th>Winner</th><th>Party</th><th>District</th><th>Sect</th><th class="text-end">Votes</th></tr></thead>
+                    <tbody id="seatWinnersBody"></tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
     </div>
+    {% endif %}
 
     <div class="row g-3 mb-4">
         <div class="col-lg-6">
             <div class="card table-card h-100">
                 <div class="card-header bg-white fw-bold">Seats by party</div>
-                <div class="card-body"><div id="seatsChart"></div></div>
+                <div class="card-body">
+                    <div id="seatsChart"></div>
+                    <div class="text-center"><button type="button" id="seatsMore" class="btn btn-sm btn-outline-secondary d-none"></button></div>
+                </div>
             </div>
         </div>
         <div class="col-lg-6">
@@ -78,7 +166,7 @@
             <table class="table table-hover align-middle mb-0" id="partyTable">
                 <thead class="table-light">
                     <tr>
-                        <th>#</th><th>Party</th>
+                        <th>#</th><th>Party</th><th>Camp</th>
                         <th class="text-end">Seats</th><th class="text-end">% of seats</th>
                         <th class="text-end">Votes</th><th class="text-end">% of votes</th>
                         <th class="text-end">Candidates</th><th class="text-end">Win rate</th>
@@ -91,6 +179,7 @@
                     <tr class="{{ 'unknown-row' if p.is_unknown }}">
                         <td>{% if not p.is_unknown %}<span class="rank-badge">{{ loop.index }}</span>{% endif %}</td>
                         <td class="fw-bold">{% if p.is_unknown %}{{ p.name }}{% else %}<a class="party-link" href="/party?year={{ current_year }}&name={{ p.name | urlencode }}">{{ p.name }}</a>{% endif %}</td>
+                        <td>{% if p.camp %}<span class="camp-pill {{ 'camp-8' if p.camp.startswith('8') else 'camp-14' }}">{{ p.camp | camp_name }}</span>{% elif p.camp is none and p.camp_split %}<span class="small text-nowrap">{% for k, n in p.camp_split %}<span class="camp-pill {{ 'camp-8' if k.startswith('8') else 'camp-14' }}">{{ k | camp_name }} · {{ n }}</span> {% endfor %}</span>{% else %}<span class="zero-cell">—</span>{% endif %}</td>
                         <td class="text-end {{ 'seat-cell' if p.seats else 'zero-cell' }}">{{ p.seats }}</td>
                         <td class="text-end">{{ p.seat_share }}%</td>
                         <td class="text-end">{{ "{:,}".format(p.votes) }}</td>
@@ -167,11 +256,139 @@
             row.style.display = row.textContent.toLowerCase().includes(q) ? '' : 'none';
         });
     }
+    {% if camp_view.has_data and camp_view.districts %}
+    // "Seats by district": a number opens the list of the winners behind it.
+    (function () {
+        const rows = {{ camp_view.rows | tojson }};
+        const box = document.getElementById('seatWinners');
+        const body = document.getElementById('seatWinnersBody');
+        const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        const districtOrder = {{ camp_view.districts | tojson }};
+        const sortSel = document.getElementById('swSort');
+        const filters = [...document.querySelectorAll('.sw-filter')];
+        const NO_PARTY = 'No party';
+        let current = null, list = [];
+
+        // Groups (parties, sects) from the most seats to the fewest; districts in
+        // their usual order. Within a group, most votes first.
+        function sorted(items, key) {
+            const size = {};
+            items.forEach(w => { size[w[key]] = (size[w[key]] || 0) + 1; });
+            const rank = key === 'district' ? v => districtOrder.indexOf(v) : v => -size[v];
+            return [...items].sort((a, b) => (rank(a[key]) - rank(b[key])) ||
+                String(a[key]).localeCompare(String(b[key]), 'ar') || (b.votes - a.votes));
+        }
+        // Each filter lists the values of the cell's winners (most seats first).
+        function fillFilters() {
+            filters.forEach(sel => {
+                const key = sel.dataset.key, counts = {};
+                list.forEach(w => { counts[w[key]] = (counts[w[key]] || 0) + 1; });
+                const values = Object.keys(counts).sort((a, b) => key === 'district'
+                    ? districtOrder.indexOf(a) - districtOrder.indexOf(b)
+                    : (counts[b] - counts[a]) || a.localeCompare(b, 'ar'));
+                sel.innerHTML = `<option value="">All</option>` +
+                    values.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+                sel.disabled = values.length < 2;
+            });
+        }
+        function render() {
+            const shown = sorted(list.filter(w => filters.every(sel => !sel.value || w[sel.dataset.key] === sel.value)),
+                                 sortSel.value);
+            body.innerHTML = shown.map(w => `<tr>
+                <td><a class="party-link" href="${esc(w.url)}">${esc(w.name)}</a></td>
+                <td>${w.party !== NO_PARTY ? `<a class="party-link" href="/party?year={{ current_year }}&name=${encodeURIComponent(w.party)}">${esc(w.party)}</a>` : `<span class="text-muted">${NO_PARTY}</span>`}</td>
+                <td>${esc(w.district)}</td><td>${esc(w.sect)}</td>
+                <td class="text-end">${w.votes.toLocaleString()}</td></tr>`).join('')
+                || '<tr><td colspan="5" class="text-muted text-center">No winner matches these filters.</td></tr>';
+            document.getElementById('swCount').textContent =
+                shown.length === list.length ? '' : `Showing ${shown.length} of ${list.length}`;
+        }
+        sortSel.addEventListener('change', render);
+        filters.forEach(sel => sel.addEventListener('change', render));
+        document.getElementById('swReset').addEventListener('click', () => {
+            sortSel.value = 'party';
+            filters.forEach(sel => { sel.value = ''; });
+            render();
+        });
+
+        document.querySelectorAll('.seat-cell').forEach(cell => cell.addEventListener('click', () => {
+            const r = rows[+cell.dataset.row], d = cell.dataset.district;
+            document.querySelectorAll('.seat-cell.active').forEach(c => c.classList.remove('active'));
+            if (current === cell) { box.classList.add('d-none'); current = null; return; }
+            current = cell;
+            cell.classList.add('active');
+            list = (d ? [[d, r.winners[d] || []]] : Object.entries(r.winners))
+                .flatMap(([dd, ws]) => ws.map(w => ({...w, district: dd, party: w.party || NO_PARTY,
+                    sect: String(w.sect || '').replace(/[أإآ]/g, 'ا')})));  // "أرمن" and "ارمن" are one sect
+            document.getElementById('seatWinnersTitle').innerHTML =
+                `<span style="color:${r.color}"><bdi>${esc(r.title)}</bdi></span> · ${esc(d || 'All districts')} · ${list.length} seat${list.length === 1 ? '' : 's'}`;
+            sortSel.value = 'party';  // party is the default order
+            fillFilters();
+            render();
+            box.classList.remove('d-none');
+            box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+        }));
+        document.getElementById('seatWinnersClose').addEventListener('click', () => {
+            box.classList.add('d-none'); current = null;
+            document.querySelectorAll('.seat-cell.active').forEach(c => c.classList.remove('active'));
+        });
+    })();
+    {% endif %}
     {% if has_data %}
     const seatsChart = {{ seats_chart_json | safe }};
     const votesChart = {{ votes_chart_json | safe }};
-    if (seatsChart.data) Plotly.newPlot('seatsChart', seatsChart.data, seatsChart.layout, {responsive:true, displayModeBar:false});
+    // Seats chart: the 15 biggest parties first, the rest behind a button.
+    // Bars run bottom to top, so the biggest are at the end of the arrays.
+    if (seatsChart.data) {
+        const SHOWN = 15;
+        const full = seatsChart.data[0];
+        const n = full.y.length;
+        const btn = document.getElementById('seatsMore');
+        let expanded = false;
+        const drawSeats = () => {
+            const k = expanded ? n : Math.min(SHOWN, n);
+            const cut = a => Array.isArray(a) ? a.slice(n - k) : a;
+            const trace = {...full, x: cut(full.x), y: cut(full.y), text: cut(full.text)};
+            const layout = {...seatsChart.layout, height: Math.max(260, 30 * k + 60)};
+            Plotly.react('seatsChart', [trace], layout, {responsive:true, displayModeBar:false});
+            btn.textContent = expanded ? 'Show less' : `Show more (${n - SHOWN} more)`;
+        };
+        if (n > SHOWN) {
+            btn.classList.remove('d-none');
+            btn.addEventListener('click', () => { expanded = !expanded; drawSeats(); });
+        }
+        drawSeats();
+    }
     if (votesChart.data) Plotly.newPlot('votesChart', votesChart.data, votesChart.layout, {responsive:true, displayModeBar:false});
+
+    // Clicking a bar or a party name opens that party's page.
+    function partyUrl(name) {
+        return `/party?year={{ current_year }}&name=${encodeURIComponent(name)}`;
+    }
+    function linkPartyChart(id) {
+        const el = document.getElementById(id);
+        if (!el || !el.on) return;
+        el.on('plotly_click', ev => {
+            const name = ev.points?.[0]?.y;
+            if (name && name !== 'Unknown') window.location.href = partyUrl(name);
+        });
+        el.on('plotly_hover', ev => el.classList.toggle('bar-link', ev.points?.[0]?.y !== 'Unknown'));
+        el.on('plotly_unhover', () => el.classList.remove('bar-link'));
+        const linkLabels = () => el.querySelectorAll('.ytick text').forEach(t => {
+            const name = t.textContent;
+            if (name === 'Unknown' || t.dataset.linked) return;
+            t.dataset.linked = '1';
+            t.style.cursor = 'pointer';
+            t.style.pointerEvents = 'all';
+            t.addEventListener('click', () => { window.location.href = partyUrl(name); });
+            t.addEventListener('mouseenter', () => { t.style.textDecoration = 'underline'; });
+            t.addEventListener('mouseleave', () => { t.style.textDecoration = ''; });
+        });
+        el.on('plotly_afterplot', linkLabels);  // labels are redrawn on show more / resize
+        linkLabels();
+    }
+    linkPartyChart('seatsChart');
+    linkPartyChart('votesChart');
     {% endif %}
 </script>
 {% include "_sidebar.html" %}

@@ -17,6 +17,8 @@ import plotly.utils
 from itertools import combinations
 from arabic_utils import normalize_arabic
 import unicodedata
+import zlib
+from markupsafe import escape
 
 
 def norm_place(value) -> str:
@@ -237,40 +239,98 @@ def _list_key(name) -> str:
     return re.sub(r"[\s\d()]+", "", text_)
 
 
+def get_ballot_data(file_id: str) -> dict:
+    """{"blank": blank ballots, "corrections": {list: votes a court added}}
+    for one district/year (see migrations/import_ballot_data.py)."""
+    request_cache = _request_dict("ballot_cache")
+    if request_cache is not None and file_id in request_cache:
+        return request_cache[file_id]
+    year, district_code = parse_file_id(file_id)
+    result = {"blank": 0, "corrections": {}}
+    if year is not None:
+        params = {"year": year, "district_code": district_code}
+        try:
+            with DB_ENGINE.connect() as conn:
+                blank = conn.execute(text("""
+                    SELECT blank_votes FROM election_blank_votes
+                    WHERE year = :year AND district_code = :district_code
+                """), params).scalar()
+                rows = conn.execute(text("""
+                    SELECT group_name, votes FROM election_list_corrections
+                    WHERE year = :year AND district_code = :district_code
+                """), params).all()
+            if blank is None:
+                print(f"No blank-ballot count for {file_id}: seats may be wrong. Run migrations/import_ballot_data.py")
+            result = {"blank": int(blank or 0), "corrections": {str(g): int(v) for g, v in rows}}
+        except Exception as exc:
+            print(f"Ballot data load failed for {file_id}: seats may be wrong. "
+                  f"Run migrations/import_ballot_data.py ({exc})")
+    if request_cache is not None:
+        request_cache[file_id] = result
+    return result
+
+
+def _assign_to_lists(groups, votes_by_name):
+    """Add up (list name, votes) pairs under the matching name in `groups`.
+    Returns (matched, unmatched). Source files spell some list names
+    differently (a list number, spacing, a hamza/madda variant), so a name
+    without an exact match is compared by its canonical key."""
+    groups = [str(g) for g in groups]
+    exact, by_key = set(groups), {}
+    for g in groups:
+        by_key.setdefault(_list_key(g), g)
+    matched, unmatched, unmatched_names = {}, {}, {}
+    for name, votes in votes_by_name:
+        target = name if name in exact else by_key.get(_list_key(name))
+        if target is not None:
+            matched[target] = matched.get(target, 0) + votes
+        else:
+            label = unmatched_names.setdefault(_list_key(name), name)
+            unmatched[label] = unmatched.get(label, 0) + votes
+    return matched, unmatched
+
+
 def group_vote_totals(file_id: str, df: pd.DataFrame) -> pd.DataFrame:
-    """Per-list (GROUP) vote totals, including list-only ballots -- the
-    single source of truth every seat-quota calculation should sum from,
-    instead of a bare df.groupby("GROUP")["VOTES"].sum() which silently
-    excludes list-only ballots and therefore undercounts every list."""
+    """Per-list (GROUP) vote totals: candidate votes, list-only ballots and
+    any court correction. Every seat calculation should use these instead of
+    a bare df.groupby("GROUP")["VOTES"].sum(), which undercounts the lists."""
     df_group = df.groupby("GROUP", as_index=False)["VOTES"].sum()
-    list_only = get_list_only_votes(file_id)
-    if not list_only:
+    extras = list(get_list_only_votes(file_id).items())
+    extras += list(get_ballot_data(file_id)["corrections"].items())
+    if not extras:
         return df_group
 
-    # The raw export sometimes files a list's list-only ballots under a
-    # slightly different spelling of its name (a leading list number, an
-    # extra space, a hamza/madda variant). Match on a canonical key so those
-    # ballots are added to the real list instead of forming a phantom list.
-    key_to_group = {}
-    for g in df_group["GROUP"].astype(str):
-        key_to_group.setdefault(_list_key(g), g)
-    extra_votes, unmatched = {}, {}
-    for name, votes in list_only.items():
-        target = name if name in set(df_group["GROUP"].astype(str)) else key_to_group.get(_list_key(name))
-        if target is not None:
-            extra_votes[target] = extra_votes.get(target, 0) + votes
-        else:
-            unmatched[name] = unmatched.get(name, 0) + votes
-
+    matched, unmatched = _assign_to_lists(df_group["GROUP"], extras)
     df_group["VOTES"] = df_group.apply(
-        lambda row: row["VOTES"] + extra_votes.get(str(row["GROUP"]), 0), axis=1
+        lambda row: row["VOTES"] + matched.get(str(row["GROUP"]), 0), axis=1
     )
-    # A list can have list-only ballots but no candidate in the current
+    # A list can have list-level votes but no candidate in the current
     # scenario; keep it so its votes still count toward the quotient.
     if unmatched:
         extra = pd.DataFrame([{"GROUP": g, "VOTES": v} for g, v in unmatched.items()])
         df_group = pd.concat([df_group, extra], ignore_index=True)
     return df_group
+
+
+def electoral_quotients(file_id: str, df_group: pd.DataFrame, num_seats: int):
+    """The two electoral quotients for the list totals in df_group, or None
+    when they cannot be computed. Every seat calculation must use this.
+
+    Blank ballots count in both quotients, as the electoral law requires:
+      Q1 = (list votes + blanks) / seats               -> lists below it are out
+      Q2 = (list votes + blanks - lists out) / seats   -> used to share the seats
+    Constitutional Council decision 15/2022 (p. 53) calculates them this way."""
+    list_votes = float(df_group["VOTES"].sum())
+    if not num_seats or list_votes <= 0:
+        return None
+    blank = get_ballot_data(file_id)["blank"]
+    counted = list_votes + blank
+    q1 = counted / num_seats
+    qualified = df_group["VOTES"] >= q1
+    if not qualified.any():
+        return None
+    q2 = (counted - float(df_group.loc[~qualified, "VOTES"].sum())) / num_seats
+    return {"blank": blank, "counted": int(counted), "q1": q1, "q2": q2}
 
 
 def load_regions_from_database():
@@ -364,14 +424,14 @@ SLUG_QADAS = {
 # Colours commonly associated with the main parties. Variants such as
 # "(سابقاً)", "مقرب من …" and "مدعوم من …" take their parent party's colour.
 PARTY_COLORS = {
-    "حزب الله": "#F9A825",
+    "حزب الله": "#FFE500",
     "حركة أمل": "#2E7D32",
     "القوات اللبنانية": "#C62828",
     "التيار الوطني الحر": "#EF6C00",
     "تيار المستقبل": "#1565C0",
     "الحزب التقدمي الاشتراكي": "#AD1457",
     "حزب الكتائب اللبنانية": "#00897B",
-    "تيار المردة": "#558B2F",
+    "تيار المردة": "#00C853",
     "تيار العزم": "#00ACC1",
     "حزب الطشناق": "#455A64",
     "تيار الكرامة": "#8E24AA",
@@ -380,6 +440,21 @@ PARTY_COLORS = {
     "الحزب السوري القومي الاجتماعي": "#37474F",
     "جمعية المشاريع (الأحباش)": "#827717",
     "الجماعة الإسلامية": "#004D40",
+    "مستقل": "#FFFFFF",
+    "حركة الاستقلال": "#3949AB",
+    "حزب الوطنيين الأحرار": "#FF8A65",
+    "حزب الاتحاد": "#9CCC65",
+    "حزب البعث العربي الاشتراكي": "#F06292",
+    "حزب الحوار الوطني": "#4DD0E1",
+    # groups of the October 2019 protest movement
+    "حزب تقدم": "#FF4081", "لنا": "#FF4081", "خط أحمر": "#FF4081", "بيروت تقاوم": "#FF4081",
+    "تحالف وطني": "#FF4081", "إعادة لبنان": "#FF4081",
+    "قوى التغيير": "#FF4081", "تحالف التغيير": "#F50057",
+    # parliamentary blocs (migrations/data/winners_2022.xlsx)
+    "التكتل الوطني المستقل": "#00C853",  # Marada's bloc
+    "التوافق الوطني": "#7E57C2",
+    "اللقاء النيابي التشاوري المستقل": "#FFB74D",  # MPs who left the FPM
+    "مشروع وطن الانسان": "#5C6BC0",
 }
 OTHER_PARTY_COLOR = "#78909C"
 NO_PARTY_COLOR = "#E0E0E0"
@@ -431,7 +506,213 @@ def map_top_parties(regions, selected_year):
     return result
 
 
-def create_interactive_map(regions, selected_year, top_parties=None):
+SHAPE_BOX = (280, 215)  # tooltip drawing size in px: every area is drawn this large
+
+
+def region_shape_svg(geometry, fill, dots=None, box=SHAPE_BOX, pad=6):
+    """An inline SVG of one map area, scaled to fill a fixed box (aspect kept),
+    so a small area is drawn as large as the biggest one."""
+    from shapely.geometry import shape
+    try:
+        geom = shape(geometry)
+    except Exception:
+        return ""
+    if geom.is_empty:
+        return ""
+    minx, miny, maxx, maxy = geom.bounds
+    kx = math.cos(math.radians((miny + maxy) / 2))  # longitude shrinks with latitude
+    w, h = (maxx - minx) * kx, maxy - miny
+    if w <= 0 or h <= 0:
+        return ""
+    geom = geom.simplify(max(w, h) / 400, preserve_topology=True)
+    scale = min((box[0] - 2 * pad) / w, (box[1] - 2 * pad) / h)
+    ox = (box[0] - w * scale) / 2
+    oy = (box[1] - h * scale) / 2
+
+    def ring(coords):
+        pts = [f"{ox + (x - minx) * kx * scale:.1f},{oy + (maxy - y) * scale:.1f}" for x, y, *_ in coords]
+        return "M" + "L".join(pts) + "Z"
+
+    polygons = getattr(geom, "geoms", [geom])
+    d = "".join(ring(p.exterior.coords) + "".join(ring(i.coords) for i in p.interiors)
+                for p in polygons if hasattr(p, "exterior"))
+    # Each dot carries its winner's card (data-tip) and page (data-url); the
+    # page shows the card when the dot is hovered and opens the page on click.
+    circles = "".join(
+        f"<circle class='mt-seat' cx='{ox + (x - minx) * kx * scale:.1f}' cy='{oy + (maxy - y) * scale:.1f}' r='6' "
+        f"fill='{color}' stroke='#212529' stroke-width='1.2' "
+        f"data-tip='{escape(tip)}' data-url='{escape(url)}' data-color='{color}'/>"
+        for x, y, color, tip, url in (dots or []))
+    return (f"<svg class='mt-shape' width='{box[0]}' height='{box[1]}' viewBox='0 0 {box[0]} {box[1]}'>"
+            f"<path d='{d}' fill='{fill}' fill-rule='evenodd' stroke='#37474f' stroke-width='1.5' "
+            f"stroke-linejoin='round'/>{circles}</svg>")
+
+
+# Camps are stored as "14 آذار" / "8 آذار" and shown under these names.
+CAMP_NAMES = {"14 آذار": "Sovereignty", "8 آذار": "Pro-resistance", "": "Neutral"}
+# Charts and labels (not the map): far from every colour in PARTY_COLORS (CIE Lab
+# distance over 25), and nothing near orange or blue.
+CAMP_COLORS = {"14 آذار": "#3E4A1F", "8 آذار": "#7A1F2B", "": "#9E9E9E"}  # dark olive, burgundy
+# The map keeps white and grey.
+CAMP_MAP_COLORS = {"14 آذار": "#FFFFFF", "8 آذار": "#8A8A8A"}
+CAMP_ACCENT = {"14 آذار": "#90A4AE", "8 آذار": "#616161"}  # tooltip border (white would not show)
+
+
+def camp_name(camp) -> str:
+    """Display name of a stored camp; no camp is "Neutral"."""
+    return CAMP_NAMES.get(camp or "", camp)
+
+
+def map_camp_majority(regions, selected_year):
+    """{slug: {camp, color, seats, votes}}: the camp (8 or 14 March) that won
+    more seats in the area's electoral district; a tie in seats goes to the
+    camp with more votes. Camps come from migrations/import_camps.py."""
+    by_file, result = {}, {}
+    for region in regions:
+        file_id = region["files"].get(selected_year)
+        if file_id:
+            by_file.setdefault(file_id, []).append(region["slug"])
+    for file_id, slugs in by_file.items():
+        df = get_candidates_df(file_id)
+        if df is None or df.empty:
+            continue
+        camp_map = get_camp_map(file_id)
+        seats = {"8 آذار": 0, "14 آذار": 0}
+        votes = {"8 آذار": 0, "14 آذار": 0}
+        for cid, v, won in zip(df["CANDIDATE_ID"], df["VOTES"], df["IS_WINNER"]):
+            camp = camp_map.get(str(cid), ("", ""))[0]
+            if camp in seats:
+                votes[camp] += int(v)
+                seats[camp] += int(bool(won))
+        if not any(votes.values()):
+            continue
+        camp = max(seats, key=lambda k: (seats[k], votes[k]))
+        for slug in slugs:
+            result[slug] = {"camp": camp, "color": CAMP_MAP_COLORS[camp], "seats": seats, "votes": votes,
+                            "tie": seats["8 آذار"] == seats["14 آذار"]}
+    return result
+
+
+DOT_MIN_GAP = 0.032  # degrees: closer than this, an area's dots would overlap on the main map
+DOT_BORDER_MARGIN = 1.0  # a dot's centre stays this many gaps inside its area's border when there is room
+DOTS_HOVER_ONLY = {"saida"}  # areas whose dots show only in the enlarged hover shape, even if they fit
+
+
+def spread_points(geometry, n, seed):
+    """n random points inside an area, as (lon, lat), and whether they fit on
+    the main map: at least DOT_MIN_GAP apart. When they do not fit, the points
+    are still spread out (for the enlarged hover shape). The same seed gives
+    the same points, so the dots do not move between page loads."""
+    import shapely
+    from shapely import affinity
+    from shapely.geometry import shape
+    geom = shape(geometry) if isinstance(geometry, dict) else geometry
+    kx = math.cos(math.radians(geom.centroid.y))
+    g = affinity.scale(geom, xfact=kx, yfact=1.0, origin=(0, 0))  # equal-distance degrees
+    rng = np.random.default_rng(seed)
+
+    def sample(area, count):
+        minx, miny, maxx, maxy = area.bounds
+        out = np.empty((0, 2))
+        for _ in range(20):
+            xs = rng.uniform(minx, maxx, count * 4)
+            ys = rng.uniform(miny, maxy, count * 4)
+            keep = shapely.contains_xy(area, xs, ys)
+            out = np.vstack([out, np.column_stack([xs[keep], ys[keep]])])
+            if len(out) >= count:
+                break
+        return out[:count]
+
+    def place(gap):
+        # Keep the dots away from the borders: first a wide margin, then a
+        # narrower one if the area is too small or too thin to hold them all.
+        best = []
+        for margin in (DOT_BORDER_MARGIN * gap, gap / 2, 0.0):
+            inner = g.buffer(-margin) if margin else g
+            if inner.is_empty or inner.area < g.area * 0.1:
+                continue
+            chosen = []
+            for x, y in sample(inner, 4000):
+                if all((x - cx) ** 2 + (y - cy) ** 2 >= gap * gap for cx, cy in chosen):
+                    chosen.append((x, y))
+                    if len(chosen) == n:
+                        return chosen
+            best = max(best, chosen, key=len)
+        return best
+
+    chosen = place(DOT_MIN_GAP)
+    fits = len(chosen) == n
+    gap = DOT_MIN_GAP
+    while len(chosen) < n and gap > 1e-6:  # too small for the map: spread them as best we can
+        gap *= 0.8
+        chosen = place(gap)
+    if len(chosen) < n:
+        p = g.representative_point()
+        chosen += [(p.x, p.y)] * (n - len(chosen))
+    chosen.sort(key=lambda c: (-c[1], c[0]))  # top to bottom, so same-party dots sit near each other
+    return [(x / kx, y) for x, y in chosen], fits
+
+
+def map_winner_dots(regions, selected_year):
+    """One dot per winner, spread over the map area of the winner's qada and
+    coloured by party. Returns (dots, area_dots): dots for the main map (areas
+    with room for them), and {slug: [(lon, lat, color)]} for every area's
+    enlarged hover shape."""
+    dots, area_dots, by_file = [], {}, {}
+    for region in regions:
+        file_id = region["files"].get(selected_year)
+        if file_id:
+            by_file.setdefault(file_id, []).append(region)
+    for file_id, file_regions in by_file.items():
+        df = get_candidates_df(file_id)
+        if df is None or df.empty:
+            continue
+        party_map = get_party_map(file_id)
+        winners = df[df["IS_WINNER"]].assign(
+            PARTY=lambda d: [party_map.get(str(c), "") for c in d["CANDIDATE_ID"]],
+            QADA=lambda d: d["DISTRICT"].map(_nrm))
+        for region in file_regions:
+            slug = region["slug"]
+            qadas = {_nrm(q) for q in SLUG_QADAS.get(slug, [])}
+            here = winners[winners["QADA"].isin(qadas)] if qadas else winners
+            if len(file_regions) == 1 and here.empty:
+                here = winners
+            if here.empty:
+                continue
+            geometry = region.get("geometry")
+            if isinstance(geometry, str):
+                try:
+                    geometry = json.loads(geometry)
+                except json.JSONDecodeError:
+                    continue
+            try:
+                positions, fits = spread_points(geometry, len(here), zlib.crc32(f"{selected_year}:{slug}".encode()))
+            except Exception as exc:
+                print(f"Dot layout failed for {slug}: {exc}")
+                continue
+            fits = fits and slug not in DOTS_HOVER_ONLY
+            # same-party dots next to each other (positions run row by row)
+            here = here.assign(FAMILY=here["PARTY"].map(party_family)).sort_values(["FAMILY", "VOTES"], ascending=[True, False])
+            area_dots[slug] = []
+            for (lon, lat), (_, w) in zip(positions, here.iterrows()):
+                party = w["PARTY"] or "No party data"
+                color = party_color(w["PARTY"]) if w["PARTY"] else NO_PARTY_COLOR
+                url = f"/candidate?file_id={file_id}&candidate_id={w['CANDIDATE_ID']}"
+                card = (f"<div class='mt-title'>{w['MEMBER']}</div>"
+                        f"<div class='mt-sub'>{region['district_label']} · {w['RELIGION']} · {w['DISTRICT']}</div>"
+                        f"<div class='mt-party'><span class='mt-dot' style='background:{color};border:1px solid #555'></span>"
+                        f"<span class='mt-party-name'>{party}</span></div>"
+                        f"<div class='mt-share'>{strip_list_number(w['GROUP'])} · {int(w['VOTES']):,} votes · click for details</div>")
+                area_dots[slug].append((lon, lat, color, card, url))
+                dots.append({
+                    "lon": lon, "lat": lat, "on_map": fits,
+                    "color": color, "party": party_family(w["PARTY"]) if w["PARTY"] else "No party data",
+                    "url": url, "html": card,
+                })
+    return dots, area_dots
+
+
+def create_interactive_map(regions, selected_year, top_parties=None, camps=None, dots=None):
     if not regions:
         return "{}"
 
@@ -501,7 +782,9 @@ def create_interactive_map(regions, selected_year, top_parties=None):
         f"{top_parties[s]['party']} ({top_parties[s]['share']}% of votes)" if s in top_parties else "No party data"
         for s in (str(x) for x in gdf["slug"])
     ]
-    color_map = {str(slug): top_parties.get(str(slug), {}).get("color", NO_PARTY_COLOR) for slug in gdf["slug"]}
+    camps = camps if camps is not None else map_camp_majority(regions, selected_year)
+    color_map = {str(slug): camps.get(str(slug), {}).get("color", NO_PARTY_COLOR) for slug in gdf["slug"]}
+    all_dots, area_dots = dots if dots is not None else map_winner_dots(regions, selected_year)
 
     geojson = json.loads(gdf.to_json())
     fig = px.choropleth(
@@ -529,11 +812,26 @@ def create_interactive_map(regions, selected_year, top_parties=None):
         file_id = region["files"].get(selected_year)
         html = (f"<div class='mt-title'>{region['district_label']}</div>"
                 f"<div class='mt-sub'>{region['name']}</div>")
+        geometry = region.get("geometry")
+        if isinstance(geometry, str):
+            try:
+                geometry = json.loads(geometry)
+            except json.JSONDecodeError:
+                geometry = None
+        if isinstance(geometry, dict):
+            html += region_shape_svg(geometry, camps.get(slug, {}).get("color", NO_PARTY_COLOR), area_dots.get(slug))
         if not file_id:
             return html + f"<div class='mt-empty'>No {selected_year} election data</div>"
         seats = int(sum(get_quota(file_id).get("rel_limits", {}).values()))
         votes = totals.get(region["district_code"], 0)
         top = top_parties.get(slug)
+        camp = camps.get(slug)
+        if camp:
+            s8, s14 = camp["seats"]["8 آذار"], camp["seats"]["14 آذار"]
+            note = " · tie, decided by votes" if camp["tie"] else ""
+            html += (f"<div class='mt-party'><span class='mt-dot' style='background:{camp['color']};"
+                     f"border:1px solid #555'></span><span class='mt-party-name'>Majority: {camp_name(camp['camp'])}</span></div>"
+                     f"<div class='mt-share'>Seats: Pro-resistance = {s8} · Sovereignty = {s14}{note}</div>")
         if top:
             html += (f"<div class='mt-party'><span class='mt-dot' style='background:{top['color']}'></span>"
                      f"<span class='mt-party-name'>{top['party']}</span></div>"
@@ -548,9 +846,19 @@ def create_interactive_map(regions, selected_year, top_parties=None):
         slug = str(trace.locations[0]) if len(trace.locations) else ""
         if slug not in region_by_slug:
             continue
-        trace.customdata = [[hover_html(slug), top_parties.get(slug, {}).get("color", "#adb5bd")]] * len(trace.locations)
+        accent = CAMP_ACCENT.get(camps.get(slug, {}).get("camp"), "#adb5bd")
+        trace.customdata = [[hover_html(slug), accent]] * len(trace.locations)
         trace.hovertemplate = None
         trace.hoverinfo = "none"
+
+    on_map = [d for d in all_dots if d["on_map"]]
+    if on_map:
+        fig.add_trace(go.Scattergeo(
+            lon=[d["lon"] for d in on_map], lat=[d["lat"] for d in on_map], mode="markers",
+            marker=dict(size=9, color=[d["color"] for d in on_map], line=dict(width=1, color="#212529")),
+            customdata=[[d["html"], d["color"], d["url"]] for d in on_map],
+            hoverinfo="none", showlegend=False,
+        ))
 
     fig.update_geos(fitbounds="locations", visible=False, bgcolor="rgba(0,0,0,0)")
     fig.update_layout(
@@ -559,6 +867,7 @@ def create_interactive_map(regions, selected_year, top_parties=None):
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         dragmode=False,
+        hoverdistance=5,  # a dot takes the hover only when the pointer is on it, not 20 px around it
     )
     return json.dumps(fig, cls=plotly.utils.PlotlyJSONEncoder)
 
@@ -973,18 +1282,12 @@ def _compute_winners_from_quota(file_id: str, df: pd.DataFrame) -> set:
     df_seats = pd.DataFrame(seats_list)
 
     df_group = group_vote_totals(file_id, df)
-    valid_electoral = df_group["VOTES"].sum()
-    if valid_electoral == 0: return set()
+    quotients = electoral_quotients(file_id, df_group, number_of_seats)
+    if quotients is None: return set()
 
-    electoral_quotient = valid_electoral / number_of_seats
     df_group["USED"] = 1
-    df_group.loc[df_group["VOTES"] < electoral_quotient, "USED"] = 0
-
-    unused_groups_votes = df_group.loc[df_group["USED"] == 0, "VOTES"].sum()
-    adjusted_electoral = valid_electoral - unused_groups_votes
-    if adjusted_electoral <= 0: return set()
-
-    electoral_quotient_adjusted = adjusted_electoral / number_of_seats
+    df_group.loc[df_group["VOTES"] < quotients["q1"], "USED"] = 0
+    electoral_quotient_adjusted = quotients["q2"]
 
     df_group_adjusted = df_group[df_group["USED"] == 1].copy()
     df_group_adjusted["QUOTIENT"] = df_group_adjusted["VOTES"] / electoral_quotient_adjusted
@@ -1183,16 +1486,11 @@ def calculate_votes_needed_for_one_group(file_id, df, target_group, target_k):
     if num_seats == 0: return None
 
     df_group = group_vote_totals(file_id, df)
-    valid_electoral = df_group["VOTES"].sum()
-    if valid_electoral == 0: return None            #check if there are any valid votes in the election data; if not, return None
+    quotients = electoral_quotients(file_id, df_group, num_seats)
+    if quotients is None: return None            #no votes, or no list reaches the electoral quotient
 
-    eq1 = valid_electoral / num_seats
+    eq1, eq2 = quotients["q1"], quotients["q2"]
     df_group["USED"] = (df_group["VOTES"] >= eq1).astype(int)               #mark groups that have passed the electoral threshold based on the electoral quotient (eq1)
-    unused_votes = df_group.loc[df_group["USED"] == 0, "VOTES"].sum()
-    adjusted_electoral = valid_electoral - unused_votes
-    if adjusted_electoral <= 0: return None             #check if there are any votes left after excluding unused groups; if not, return None
-
-    eq2 = adjusted_electoral / num_seats
     df_adj = df_group[df_group["USED"] == 1].copy()
     df_adj["QUOTIENT"] = df_adj["VOTES"] / eq2
     df_adj["INITIAL_SEATS"] = df_adj["QUOTIENT"].apply(lambda x: math.floor(round(x, 9)))
@@ -1344,6 +1642,8 @@ def strip_list_number(name) -> str:
     return cleaned or text
 
 app.jinja_env.filters["clean_list_name"] = strip_list_number
+app.jinja_env.filters["camp_name"] = camp_name
+app.jinja_env.globals["CAMP_COLORS"] = CAMP_COLORS
 
 
 def safe_sheet_name(name: str) -> str:
@@ -1416,10 +1716,11 @@ def build_excel_report(file_id: str, district_label: str):
     totals = group_vote_totals(file_id, df)
     cand_votes = df.groupby("GROUP")["VOTES"].sum().to_dict()
     total_valid = int(totals["VOTES"].sum())
-    q1 = total_valid / num_seats if num_seats else 0
+    corrections = _assign_to_lists(totals["GROUP"], get_ballot_data(file_id)["corrections"].items())[0]
+    quotients = electoral_quotients(file_id, totals, num_seats) or {"blank": 0, "counted": total_valid, "q1": 0, "q2": 0}
+    q1, q2 = quotients["q1"], quotients["q2"]
     totals["QUALIFIED"] = totals["VOTES"] >= q1
     qualified_votes = int(totals.loc[totals["QUALIFIED"], "VOTES"].sum())
-    q2 = qualified_votes / num_seats if num_seats else 0
     seats_by_list = df[df["IS_WINNER"]].groupby("GROUP").size().to_dict()
 
     list_rows = []
@@ -1433,7 +1734,8 @@ def build_excel_report(file_id: str, district_label: str):
             "List": strip_list_number(g),
             "Candidates": int((df["GROUP"] == g).sum()),
             "Candidate votes": int(cand_votes.get(g, 0)),
-            "List-only votes": v - int(cand_votes.get(g, 0)),
+            "List-only votes": v - int(cand_votes.get(g, 0)) - corrections.get(g, 0),
+            **({"Court correction": corrections.get(g, 0)} if corrections else {}),
             "Total votes": v,
             "% of valid votes": v / total_valid if total_valid else 0,
             "Passed threshold": "Yes" if ok else "No",
@@ -1465,11 +1767,17 @@ def build_excel_report(file_id: str, district_label: str):
     df["MOVED"] = df["ORIG_LIST"] != df["LIST"]
     party_map = get_party_map(file_id)
     df["PARTY"] = [party_map.get(str(cid), "") for cid in df["CANDIDATE_ID"]]
+    bloc_map = get_bloc_map(file_id)
+    df["BLOC"] = [bloc_map.get(str(cid), ("", ""))[0] for cid in df["CANDIDATE_ID"]]
+    df["BLOC_NOTE"] = [bloc_map.get(str(cid), ("", ""))[1] for cid in df["CANDIDATE_ID"]]
+    camp_map = get_camp_map(file_id)
+    df["CAMP"] = [camp_map.get(str(cid), ("", ""))[0] for cid in df["CANDIDATE_ID"]]
 
     def cand_table(frame):
-        return pd.DataFrame({
+        table = pd.DataFrame({
             "Candidate": frame["MEMBER"],
             "Party": frame["PARTY"],
+            "Camp": frame["CAMP"].map(camp_name),
             "List": frame["LIST"],
             "Sect": frame["RELIGION"],
             "District": frame["DISTRICT"],
@@ -1482,6 +1790,10 @@ def build_excel_report(file_id: str, district_label: str):
             "Original list": frame["ORIG_LIST"],
             "Moved": ["Yes" if m else "" for m in frame["MOVED"]],
         })
+        if bloc_map:
+            table["Bloc (3 June 2022)"] = frame["BLOC"].values
+            table["Later bloc changes"] = frame["BLOC_NOTE"].values
+        return table
 
     candidates_df = cand_table(df.sort_values(["IS_WINNER", "VOTES"], ascending=[False, False]))
     winners_df = cand_table(df[df["IS_WINNER"]].sort_values(["DISTRICT", "RELIGION", "VOTES"], ascending=[True, True, False]))
@@ -1571,15 +1883,20 @@ def build_excel_report(file_id: str, district_label: str):
         ("", ""),
         ("Seats", num_seats), ("Lists", int(len(totals))), ("Candidates", int(len(df))),
         ("Candidate (preferential) votes", int(df["VOTES"].sum())),
-        ("List-only votes", total_valid - int(df["VOTES"].sum())),
-        ("Total valid list votes", total_valid),
+        ("List-only votes", total_valid - int(df["VOTES"].sum()) - sum(corrections.values())),
+        *([("Votes added by court correction", sum(corrections.values()))] if corrections else []),
+        ("Total list votes", total_valid),
+        ("Blank ballots", quotients["blank"]),
+        ("Total counted ballots (list votes + blank)", quotients["counted"]),
         ("", ""),
-        ("First electoral quotient (Q1 = votes / seats)", round(q1, 2)),
+        ("First electoral quotient (Q1 = counted ballots / seats)", round(q1, 2)),
         ("Lists that passed Q1", int(totals["QUALIFIED"].sum())),
         ("Votes of qualified lists", qualified_votes),
-        ("Second quotient (Q2 = qualified votes / seats)", round(q2, 2)),
+        ("Second quotient (Q2 = (qualified votes + blank) / seats)", round(q2, 2)),
         ("", ""),
-        ("Note", "Blank and invalid ballots are not included in these totals."),
+        ("Note", "Blank ballots count in both quotients; invalid ballots do not."),
+        *([("Note", "Result after Constitutional Council decision 15/2022 (24 November 2022). "
+                    "Its vote corrections are added to the lists, not to candidates.")] if corrections else []),
         ("Note", "Allocation % = candidate votes / votes of qualified lists' candidates in the same district."),
     ]
     summary_df = pd.DataFrame(summary_rows, columns=["Item", "Value"])
@@ -1830,17 +2147,23 @@ def index():
     ]
 
     top_parties = map_top_parties(map_regions, selected_year)
-    legend = {}
-    for info in top_parties.values():
-        entry = legend.setdefault(info["party"], {"party": info["party"], "color": info["color"], "areas": 0})
-        entry["areas"] += 1
-    map_legend = sorted(legend.values(), key=lambda e: -e["areas"])
+    camps = map_camp_majority(map_regions, selected_year)
+    map_legend = [{"camp": camp_name(camp), "color": color,
+                   "areas": sum(1 for c in camps.values() if c["camp"] == camp)}
+                  for camp, color in (("14 آذار", CAMP_MAP_COLORS["14 آذار"]), ("8 آذار", CAMP_MAP_COLORS["8 آذار"]))]
+
+    dots = map_winner_dots(map_regions, selected_year)
+    dot_legend = {}
+    for d in dots[0]:
+        entry = dot_legend.setdefault(d["party"], {"party": d["party"], "color": d["color"], "seats": 0})
+        entry["seats"] += 1
+    dot_legend = sorted(dot_legend.values(), key=lambda e: (-e["seats"], e["party"]))
 
     return render_template(
         "index.html",
-        map_json=create_interactive_map(map_regions, selected_year, top_parties),
-        map_legend=map_legend,
-        map_missing=len(top_parties) < len(map_regions),
+        map_json=create_interactive_map(map_regions, selected_year, top_parties, camps, dots),
+        map_legend=map_legend, dot_legend=dot_legend,
+        map_missing=len(camps) < len(map_regions),
         regions=unique_districts,
         available_slugs=[region["slug"] for region in available_regions],
         current_year=selected_year,
@@ -1867,7 +2190,9 @@ def region_detail(slug):
     df_agg = df.groupby("CANDIDATE_ID", as_index=False).agg({"MEMBER": "first", "GROUP": "first", "RELIGION": "first", "DISTRICT": "first", "IS_WINNER": "max", "VOTES": "sum"})
 
     party_map = get_party_map(file_id)
-    candidates = [{"id": str(r["CANDIDATE_ID"]), "name": str(r["MEMBER"]), "group": str(r["GROUP"]), "votes": int(r["VOTES"]), "religion": str(r["RELIGION"]), "district": str(r["DISTRICT"]), "is_winner": bool(r["IS_WINNER"]), "party": party_map.get(str(r["CANDIDATE_ID"]), "")} for _, r in df_agg.iterrows()]
+    bloc_map = get_bloc_map(file_id)
+    camp_map = get_camp_map(file_id)
+    candidates = [{"id": str(r["CANDIDATE_ID"]), "name": str(r["MEMBER"]), "group": str(r["GROUP"]), "votes": int(r["VOTES"]), "religion": str(r["RELIGION"]), "district": str(r["DISTRICT"]), "is_winner": bool(r["IS_WINNER"]), "party": party_map.get(str(r["CANDIDATE_ID"]), ""), "bloc": bloc_map.get(str(r["CANDIDATE_ID"]), ("", ""))[0], "bloc_note": bloc_map.get(str(r["CANDIDATE_ID"]), ("", ""))[1], "camp": camp_map.get(str(r["CANDIDATE_ID"]), ("", ""))[0], "camp_basis": camp_map.get(str(r["CANDIDATE_ID"]), ("", ""))[1]} for _, r in df_agg.iterrows()]
 
     grouped = {}
     for c in candidates: grouped.setdefault(c["group"], []).append(c)
@@ -2009,6 +2334,10 @@ def candidate_pens():
             "name": str(cand["MEMBER"]), "group": strip_list_number(cand["GROUP"]),
             "religion": str(cand["RELIGION"]), "district": str(cand["DISTRICT"]),
             "party": get_party_map(file_id).get(str(cand["CANDIDATE_ID"]), ""),
+            "bloc": get_bloc_map(file_id).get(str(cand["CANDIDATE_ID"]), ("", ""))[0],
+            "bloc_note": get_bloc_map(file_id).get(str(cand["CANDIDATE_ID"]), ("", ""))[1],
+            "camp": get_camp_map(file_id).get(str(cand["CANDIDATE_ID"]), ("", ""))[0],
+            "camp_basis": get_camp_map(file_id).get(str(cand["CANDIDATE_ID"]), ("", ""))[1],
             "votes": int(cand["VOTES"]), "is_winner": bool(cand["IS_WINNER"]),
         },
         pens=top, pens_count=len(rows), pens_total_votes=pens_total_votes,
@@ -2155,12 +2484,68 @@ def get_party_map(file_id: str) -> dict:
     return result
 
 
+def get_bloc_map(file_id: str) -> dict:
+    """{candidate_id: (bloc, note)} for MPs of one district/year. A bloc is a
+    group in parliament, not a party. 2022 only: "bloc" is the one on 3 June
+    2022, "note" holds later changes (see migrations/import_blocs_2022.py)."""
+    request_cache = _request_dict("bloc_cache")
+    if request_cache is not None and file_id in request_cache:
+        return request_cache[file_id]
+    year, district_code = parse_file_id(file_id)
+    result = {}
+    if year is not None:
+        try:
+            with DB_ENGINE.connect() as conn:
+                rows = conn.execute(text("""
+                    SELECT CAST(candidate_id AS TEXT), COALESCE(bloc, ''), COALESCE(bloc_note, '')
+                    FROM election_members
+                    WHERE year = :year AND district_code = :d AND (bloc IS NOT NULL OR bloc_note IS NOT NULL)
+                """), {"year": year, "d": district_code}).all()
+            result = {str(cid): (bloc, note) for cid, bloc, note in rows}
+        except Exception as exc:
+            print(f"Bloc load failed for {file_id}: {exc}")
+    if request_cache is not None:
+        request_cache[file_id] = result
+    return result
+
+
+CAMP_BASIS_LABELS = {"party": "by party", "list": "by the list it ran on",
+                     "winners_list": "from the reviewed 2022 winners list"}  # migrations/import_winners_2022.py
+
+
+def get_camp_map(file_id: str) -> dict:
+    """{candidate_id: (camp, basis)}: "8 آذار" or "14 آذار" and why
+    (see migrations/import_camps.py and import_winners_2022.py). Missing = neutral or not known."""
+    request_cache = _request_dict("camp_cache")
+    if request_cache is not None and file_id in request_cache:
+        return request_cache[file_id]
+    year, district_code = parse_file_id(file_id)
+    result = {}
+    if year is not None:
+        try:
+            with DB_ENGINE.connect() as conn:
+                rows = conn.execute(text("""
+                    SELECT CAST(candidate_id AS TEXT), camp, COALESCE(camp_basis, '')
+                    FROM election_members
+                    WHERE year = :year AND district_code = :d AND camp IS NOT NULL
+                """), {"year": year, "d": district_code}).all()
+            result = {str(cid): (camp, CAMP_BASIS_LABELS.get(basis, basis)) for cid, camp, basis in rows}
+        except Exception as exc:  # column missing until migrations/import_camps.py runs
+            print(f"Camp load failed for {file_id}: {exc}")
+    if request_cache is not None:
+        request_cache[file_id] = result
+    return result
+
+
 def build_parties_payload(year: str):
     """Party analytics across every district for one year (current scenario)."""
     UNKNOWN = "Unknown"
     parties = {}
     district_labels = []
     totals = {"candidates": 0, "votes": 0, "seats": 0}
+    # Each candidate's own camp (migrations/import_camps.py); "" = neutral or not known.
+    camps = {key: {"candidates": 0, "votes": 0, "seats": 0, "districts": {}, "parties": {}, "winners": {}}
+             for key in ("8 آذار", "14 آذار", "")}
 
     for region in deduplicated_display_regions(load_regions_from_database()):
         file_id = region["files"].get(year)
@@ -2170,12 +2555,26 @@ def build_parties_payload(year: str):
         label = region["district_label"]
         district_labels.append(label)
         party_map = get_party_map(file_id)
+        camp_map = get_camp_map(file_id)
         for _, r in df.iterrows():
             party = party_map.get(str(r["CANDIDATE_ID"])) or UNKNOWN
             votes, won = int(r["VOTES"]), bool(r["IS_WINNER"])
+            camp = camp_map.get(str(r["CANDIDATE_ID"]), ("", ""))[0]
+            c = camps[camp if camp in camps else ""]
+            c["candidates"] += 1; c["votes"] += votes; c["seats"] += int(won)
+            if won:
+                c["districts"][label] = c["districts"].get(label, 0) + 1
+                c["parties"][party] = c["parties"].get(party, 0) + 1
+                # the winners behind each cell of the "Seats by district" table
+                c["winners"].setdefault(label, []).append({
+                    "name": str(r["MEMBER"]), "party": "" if party == UNKNOWN else party,
+                    "votes": votes, "sect": str(r["RELIGION"]),
+                    "url": f"/candidate?file_id={file_id}&candidate_id={r['CANDIDATE_ID']}"})
             entry = parties.setdefault(party, {
                 "candidates": 0, "votes": 0, "seats": 0, "districts": {}, "sects": {}, "top": None, "winners": [],
+                "camps": {},
             })
+            entry["camps"][camp] = entry["camps"].get(camp, 0) + 1
             entry["candidates"] += 1
             entry["votes"] += votes
             entry["seats"] += int(won)
@@ -2203,6 +2602,9 @@ def build_parties_payload(year: str):
             "top": e["top"], "districts": e["districts"],
             "sects": sorted(e["sects"].items(), key=lambda kv: -kv[1]),
             "winners": sorted(e["winners"], key=lambda w: -w["votes"]),
+            # One camp for the whole party, or how its candidates split (e.g. independents)
+            "camp": next(iter(e["camps"])) if len(e["camps"]) == 1 else None,
+            "camp_split": sorted(((k, n) for k, n in e["camps"].items() if k), key=lambda kv: kv[0]),
         })
     rows.sort(key=lambda r: (r["is_unknown"], -r["seats"], -r["votes"]))
 
@@ -2240,7 +2642,27 @@ def build_parties_payload(year: str):
     vote_parties = sorted(known, key=lambda r: -r["votes"])[:15]
     matrix_districts = [d for d in district_labels if any(r["districts"].get(d, {}).get("seats") for r in seat_parties)]
 
+    camp_rows = []
+    for key in ("8 آذار", "14 آذار", ""):
+        title, color = camp_name(key), CAMP_COLORS[key]
+        c = camps[key]
+        camp_rows.append({
+            "key": key, "title": title, "color": color,
+            "seats": c["seats"], "votes": c["votes"], "candidates": c["candidates"],
+            "seat_share": round(c["seats"] / totals["seats"] * 100, 1) if totals["seats"] else 0.0,
+            "vote_share": round(c["votes"] / totals["votes"] * 100, 1) if totals["votes"] else 0.0,
+            "districts": c["districts"],
+            "winners": {d: sorted(ws, key=lambda w: -w["votes"]) for d, ws in c["winners"].items()},
+            "parties": sorted(c["parties"].items(), key=lambda kv: (kv[0] == UNKNOWN, -kv[1], kv[0])),
+        })
+    camp_view = {
+        "rows": camp_rows, "seats_total": totals["seats"], "majority": totals["seats"] // 2 + 1,
+        "has_data": any(r["candidates"] for r in camp_rows if r["key"]),
+        "districts": [d for d in district_labels if any(r["districts"].get(d) for r in camp_rows)],
+    }
+
     return {
+        "camp_view": camp_view,
         "has_data": bool(known), "party_rows": rows, "known_rows": known, "unknown_row": unknown,
         "coverage": coverage, "seat_parties": seat_parties, "matrix_districts": matrix_districts,
         "seats_chart_json": bar(seat_parties, "seats", "Seats", "#1b5e20"),
@@ -3297,7 +3719,12 @@ def api_chat():
     if has("حاصل"):
         if num_seats == 0:
             return _chat_reply("لا توجد بيانات مقاعد.", context=ctx)
-        return _chat_reply(f"📊 الحاصل الانتخابي ≈ <b>{int(total_votes / num_seats):,}</b> صوتاً ({total_votes:,} صوت ÷ {num_seats} مقعد).",
+        quotients = electoral_quotients(fid, group_vote_totals(fid, df), num_seats)
+        if quotients is None:
+            return _chat_reply("لا توجد أصوات كافية لحساب الحاصل.", context=ctx)
+        return _chat_reply(f"📊 الحاصل الأول: <b>{quotients['q1']:,.2f}</b> "
+                           f"({quotients['counted']:,} صوت، منها {quotients['blank']:,} ورقة بيضاء ÷ {num_seats} مقعد)."
+                           f"<br>الحاصل الثاني، بعد حسم أصوات اللوائح غير المؤهلة: <b>{quotients['q2']:,.2f}</b>.",
                            suggestions=["ملخص", "من فاز"], context=ctx)
 
     # --- 7) winners (all / by religion / by list) ---
@@ -3334,8 +3761,9 @@ def api_chat():
         winners = df[df["IS_WINNER"] == True]
         html = (f"👥 المرشحون: <b>{len(df)}</b><br>🗳️ مجموع الأصوات: <b>{total_votes:,}</b><br>"
                 f"💺 المقاعد: <b>{num_seats}</b><br>📋 اللوائح: <b>{len(groups_all)}</b><br>")
-        if num_seats > 0:
-            html += f"📐 الحاصل: <b>{int(total_votes / num_seats):,}</b><br>"
+        quotients = electoral_quotients(fid, group_vote_totals(fid, df), num_seats)
+        if quotients:
+            html += f"📐 الحاصل الأول: <b>{quotients['q1']:,.2f}</b> — الثاني: <b>{quotients['q2']:,.2f}</b><br>"
         html += "<br><b style='color:#43a047;'>🏆 توزيع المقاعد:</b><br>"
         if not winners.empty:
             for grp, cnt in winners.groupby("GROUP")["MEMBER"].count().sort_values(ascending=False).items():

@@ -14,6 +14,7 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from candidate_corrections import CorrectionError, correct_pens, correct_votes  # noqa: E402
 from import_from_excel import (  # noqa: E402
     BASE_DIR, DATABASE_URL, find_file, load_district, normalize_district_code, std_cols,
 )
@@ -49,9 +50,14 @@ def pen_rows(year: str, district: str, folder: str):
     raw["MEMBER"] = _clean(raw["MEMBER"])
     raw["GROUP"] = _clean(raw["GROUP"])
     raw["VOTES"] = pd.to_numeric(raw["VOTES"], errors="coerce").fillna(0).astype(int)
-    raw["BALLOT PEN"] = _clean(raw["BALLOT PEN"])
+    raw["BALLOT PEN"] = _clean(raw["BALLOT PEN"].fillna(""))
     for col in ("NEIGHBORHOOD", "VOTING PLACE"):
         raw[col] = _clean(raw[col]) if col in raw.columns else ""
+
+    try:
+        raw = correct_pens(correct_votes(raw, year, district), year, district)
+    except CorrectionError as exc:
+        return None, f"correction does not match the Excel files: {exc}"
 
     # Some source rows (South3/2022) have the town and the polling-place name
     # in each other's column. The pen name always starts with the town, so
@@ -61,6 +67,11 @@ def pen_rows(year: str, district: str, folder: str):
         for pen, nb, vp in zip(raw["BALLOT PEN"], raw["NEIGHBORHOOD"], raw["VOTING PLACE"])
     ]
     raw.loc[swapped, ["NEIGHBORHOOD", "VOTING PLACE"]] = raw.loc[swapped, ["VOTING PLACE", "NEIGHBORHOOD"]].values
+
+    # Some overseas rows (North2/2022) have no pen name, but their VOTING PLACE
+    # is the full pen name. Use it, or groupby() below drops their votes.
+    no_pen = raw["BALLOT PEN"] == ""
+    raw.loc[no_pen, "BALLOT PEN"] = raw.loc[no_pen, "VOTING PLACE"]
 
     ids = data["votes"][["MEMBER", "GROUP", "candidate_id"]].drop_duplicates(["MEMBER", "GROUP"])
     merged = raw.merge(ids, on=["MEMBER", "GROUP"], how="left")

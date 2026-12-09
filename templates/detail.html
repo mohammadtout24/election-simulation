@@ -297,7 +297,7 @@
                         </div>
                         <div class="sortable-list" id="list-{{ safe_id }}" data-group="{{ group_name }}">
                             {% for c in candidates %}
-                            <div class="candidate-card {{ 'winner-card' if c.is_winner else 'loser-card' }}" onclick="openCandidateProfile(this)" data-name="{{ c.name }}" data-candidate-id="{{ c.id }}" data-votes="{{ c.votes }}" data-religion="{{ c.religion }}" data-district="{{ c.district }}" data-group="{{ group_name }}" data-party="{{ c.party }}" data-winner="{{ 'true' if c.is_winner else 'false' }}">
+                            <div class="candidate-card {{ 'winner-card' if c.is_winner else 'loser-card' }}" onclick="openCandidateProfile(this)" data-name="{{ c.name }}" data-candidate-id="{{ c.id }}" data-votes="{{ c.votes }}" data-religion="{{ c.religion }}" data-district="{{ c.district }}" data-group="{{ group_name }}" data-party="{{ c.party }}" data-bloc="{{ c.bloc }}" data-bloc-note="{{ c.bloc_note }}" data-camp="{{ c.camp | camp_name if c.camp else '' }}" data-camp-basis="{{ c.camp_basis }}" data-winner="{{ 'true' if c.is_winner else 'false' }}">
                                 <div class="d-flex justify-content-between align-items-center">
                                     <div class="text-truncate d-flex align-items-start gap-2">
                                         <input type="checkbox" class="sel-checkbox mt-1"
@@ -419,6 +419,15 @@
                     <div class="profile-label">Political party</div>
                     <div class="profile-value"><a id="profileParty" href="#" style="color:#5e35b1;">-</a></div>
                 </div>
+                <div class="profile-row" id="profileCampRow" style="display:none;">
+                    <div class="profile-label">Camp</div>
+                    <div class="profile-value"><span id="profileCamp"></span> <span id="profileCampBasis" class="text-muted small"></span></div>
+                </div>
+                <div class="profile-row" id="profileBlocRow" style="display:none;">
+                    <div class="profile-label">Parliamentary bloc</div>
+                    <div class="profile-value"><span id="profileBloc"></span> <span id="profileBlocDate" class="text-muted small">(3 June 2022)</span></div>
+                    <div id="profileBlocNote" class="small text-muted"></div>
+                </div>
                 <div class="profile-row">
                     <div class="row">
                         <div class="col-6">
@@ -525,6 +534,15 @@
         document.getElementById('profileParty').textContent = party;
         document.getElementById('profileParty').href = '/party?year={{ current_year }}&name=' + encodeURIComponent(party);
         document.getElementById('profilePartyRow').style.display = party ? '' : 'none';
+        const bloc = card.dataset.bloc || '', blocNote = card.dataset.blocNote || '';
+        document.getElementById('profileBloc').textContent = bloc;
+        document.getElementById('profileBlocDate').style.display = bloc ? '' : 'none';
+        document.getElementById('profileBlocNote').textContent = blocNote;
+        document.getElementById('profileBlocRow').style.display = (bloc || blocNote) ? '' : 'none';
+        const camp = card.dataset.camp || '', campBasis = card.dataset.campBasis || '';
+        document.getElementById('profileCamp').textContent = camp;
+        document.getElementById('profileCampBasis').textContent = campBasis ? '(' + campBasis + ')' : '';
+        document.getElementById('profileCampRow').style.display = camp ? '' : 'none';
         document.getElementById('profileVotes').textContent = votes.toLocaleString();
         document.getElementById('profileListPercent').textContent = formatPercent(votes, listTotal);
         document.getElementById('profileDistrictPercent').textContent = formatPercent(votes, districtTotal);

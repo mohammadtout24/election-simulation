@@ -19,7 +19,9 @@ import pandas as pd
 from sqlalchemy import create_engine, text
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from arabic_utils import normalize_arabic
+from candidate_corrections import CorrectionError, correct_members, correct_votes
 
 _LEADING_LIST_NUMBER = re.compile(r"^\(?\s*\d+\s*\)?\s*")
 
@@ -105,6 +107,14 @@ def load_district(year: str, district: str, folder: str):
     data_df["MEMBER"] = data_df["MEMBER"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
     data_df["GROUP"] = data_df["GROUP"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip()
     data_df["VOTES"] = pd.to_numeric(data_df["VOTES"], errors="coerce").fillna(0).astype(int)
+
+    # Reviewed fixes (candidate_corrections.py), before any matching. The ids
+    # above come from the Excel row order and must not change.
+    try:
+        data_df = correct_votes(data_df, year, district)
+        members_df = correct_members(members_df, data_df, year, district)
+    except CorrectionError as exc:
+        return None, f"correction does not match the Excel files: {exc}"
 
     # "List only" ballots (a valid preferential-vote category under Lebanese
     # electoral law: voting for a list without marking a personal preference)
