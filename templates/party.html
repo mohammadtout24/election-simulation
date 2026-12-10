@@ -42,12 +42,14 @@
     </div>
 
     <div class="card table-card mb-4">
-        <div class="card-header bg-white fw-bold">Candidates of this party ({{ candidates|length }})</div>
+        {# Only the party's winners are listed (the boxes above still count every candidate). #}
+        {% set table_rows = candidates | selectattr('is_winner') | list %}
+        <div class="card-header bg-white fw-bold">Winners of this party ({{ table_rows|length }})</div>
         <div class="table-responsive">
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-light"><tr><th>Candidate</th><th>District</th><th>Seat</th><th>List</th><th class="text-end">Votes</th><th>Result</th></tr></thead>
                 <tbody>
-                    {% for c in candidates %}
+                    {% for c in table_rows %}
                     <tr class="{{ 'table-success' if c.is_winner }}">
                         <td class="fw-bold"><a class="plain" href="/candidate?file_id={{ c.file_id | urlencode }}&candidate_id={{ c.id | urlencode }}">{{ c.name }}</a></td>
                         <td>{{ c.district }}</td>
@@ -56,6 +58,8 @@
                         <td class="text-end fw-bold">{{ "{:,}".format(c.votes) }}</td>
                         <td>{{ 'Winner' if c.is_winner else 'Not elected' }}</td>
                     </tr>
+                    {% else %}
+                    <tr><td colspan="6" class="text-muted text-center">No winners.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>

@@ -32,6 +32,27 @@ def norm_place(value) -> str:
 
 app = Flask(__name__)
 
+
+@app.after_request
+def gzip_response(response):
+    """Compress large text pages (the map page is several MB of shapes) when
+    the browser accepts gzip; this matters over a slow link or a tunnel."""
+    import gzip
+    if (response.direct_passthrough or response.status_code != 200
+            or "gzip" not in request.headers.get("Accept-Encoding", "")
+            or response.headers.get("Content-Encoding")
+            or not (response.mimetype or "").startswith(("text/", "application/json", "application/javascript"))):
+        return response
+    data = response.get_data()
+    if len(data) < 1024:
+        return response
+    response.set_data(gzip.compress(data, compresslevel=6))
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(response.get_data()))
+    response.vary.add("Accept-Encoding")
+    return response
+
+
 # --- COLORS (Matching the requested map) ---
 REGION_COLORS = {
     "beirut_one": "#90A4AE", "beirut_two": "#90A4AE", "akkar": "#90A4AE",
@@ -441,6 +462,8 @@ PARTY_COLORS = {
     "جمعية المشاريع (الأحباش)": "#827717",
     "الجماعة الإسلامية": "#004D40",
     "مستقل": "#FFFFFF",
+    # independents by camp (migrations/split_independents.py): light versions of the camp colours
+    "مستقل/سيادي": "#B5BF8A", "مستقل/ممانعة": "#E3B5BB", "مستقل/حيادي": "#FFFFFF",
     "حركة الاستقلال": "#3949AB",
     "حزب الوطنيين الأحرار": "#FF8A65",
     "حزب الاتحاد": "#9CCC65",
@@ -458,7 +481,7 @@ PARTY_COLORS = {
 }
 OTHER_PARTY_COLOR = "#78909C"
 NO_PARTY_COLOR = "#E0E0E0"
-NON_PARTY_LABELS = {"مستقل"}
+NON_PARTY_LABELS = {"مستقل", "مستقل/سيادي", "مستقل/ممانعة", "مستقل/حيادي"}
 
 
 def party_family(party: str) -> str:
@@ -550,11 +573,14 @@ def region_shape_svg(geometry, fill, dots=None, box=SHAPE_BOX, pad=6):
 
 # Camps are stored as "14 آذار" / "8 آذار" and shown under these names.
 CAMP_NAMES = {"14 آذار": "Sovereignty", "8 آذار": "Pro-resistance", "": "Neutral"}
-# Charts and labels (not the map): far from every colour in PARTY_COLORS (CIE Lab
-# distance over 25), and nothing near orange or blue.
-CAMP_COLORS = {"14 آذار": "#3E4A1F", "8 آذار": "#7A1F2B", "": "#9E9E9E"}  # dark olive, burgundy
 # The map keeps white and grey.
 CAMP_MAP_COLORS = {"14 آذار": "#FFFFFF", "8 آذار": "#8A8A8A"}
+# Parties page (camps section, seats chart, camp badges):
+# (fill, text on white, text on the fill). Yellow text would not read on white,
+# so Pro-resistance's numbers use a dark gold; Sovereignty is the seats chart's green.
+CAMP_SECTION_COLORS = {"8 آذار": ("#FDD835", "#9A7B00", "#212529"),
+                       "14 آذار": ("#1B5E20", "#1B5E20", "#FFFFFF"),
+                       "": ("#9E9E9E", "#9E9E9E", "#FFFFFF")}
 CAMP_ACCENT = {"14 آذار": "#90A4AE", "8 آذار": "#616161"}  # tooltip border (white would not show)
 
 
@@ -1643,7 +1669,7 @@ def strip_list_number(name) -> str:
 
 app.jinja_env.filters["clean_list_name"] = strip_list_number
 app.jinja_env.filters["camp_name"] = camp_name
-app.jinja_env.globals["CAMP_COLORS"] = CAMP_COLORS
+app.jinja_env.globals["CAMP_SECTION_COLORS"] = CAMP_SECTION_COLORS
 
 
 def safe_sheet_name(name: str) -> str:
@@ -2572,9 +2598,11 @@ def build_parties_payload(year: str):
                     "url": f"/candidate?file_id={file_id}&candidate_id={r['CANDIDATE_ID']}"})
             entry = parties.setdefault(party, {
                 "candidates": 0, "votes": 0, "seats": 0, "districts": {}, "sects": {}, "top": None, "winners": [],
-                "camps": {},
+                "camps": {}, "seat_camps": {},
             })
             entry["camps"][camp] = entry["camps"].get(camp, 0) + 1
+            if won:
+                entry["seat_camps"][camp] = entry["seat_camps"].get(camp, 0) + 1
             entry["candidates"] += 1
             entry["votes"] += votes
             entry["seats"] += int(won)
@@ -2605,6 +2633,8 @@ def build_parties_payload(year: str):
             # One camp for the whole party, or how its candidates split (e.g. independents)
             "camp": next(iter(e["camps"])) if len(e["camps"]) == 1 else None,
             "camp_split": sorted(((k, n) for k, n in e["camps"].items() if k), key=lambda kv: kv[0]),
+            # camp most of its winners are in ("" = neutral), for the seats chart colours
+            "seat_camp": max(e["seat_camps"], key=lambda k: (e["seat_camps"][k], k != "")) if e["seat_camps"] else "",
         })
     rows.sort(key=lambda r: (r["is_unknown"], -r["seats"], -r["votes"]))
 
@@ -2621,12 +2651,15 @@ def build_parties_payload(year: str):
         coverage[f"{key}_pct"] = round(coverage[f"{key}_known"] / total * 100, 1) if total else 0.0
 
     def bar(items, value_key, title, color):
+        """Horizontal bar chart; color is one colour or a function of the row."""
         if not items:
             return "{}"
         ordered = list(reversed(items))
         fig = go.Figure(go.Bar(
             x=[r[value_key] for r in ordered], y=[r["name"] for r in ordered], orientation="h",
-            marker_color=color, text=[f"{r[value_key]:,}" for r in ordered],
+            marker_color=[color(r) for r in ordered] if callable(color) else color,
+            marker_line=dict(width=1, color="rgba(0,0,0,0.25)"),
+            text=[f"{r[value_key]:,}" for r in ordered],
             textposition="outside", cliponaxis=False,
             hovertemplate="%{y}<br>" + title + ": %{x:,}<extra></extra>",
         ))
@@ -2644,10 +2677,12 @@ def build_parties_payload(year: str):
 
     camp_rows = []
     for key in ("8 آذار", "14 آذار", ""):
-        title, color = camp_name(key), CAMP_COLORS[key]
+        title = camp_name(key)
+        # This section has its own colours: fill, text on white, text on the fill.
+        color, text_color, on_color = CAMP_SECTION_COLORS[key]
         c = camps[key]
         camp_rows.append({
-            "key": key, "title": title, "color": color,
+            "key": key, "title": title, "color": color, "text_color": text_color, "on_color": on_color,
             "seats": c["seats"], "votes": c["votes"], "candidates": c["candidates"],
             "seat_share": round(c["seats"] / totals["seats"] * 100, 1) if totals["seats"] else 0.0,
             "vote_share": round(c["votes"] / totals["votes"] * 100, 1) if totals["votes"] else 0.0,
@@ -2665,7 +2700,9 @@ def build_parties_payload(year: str):
         "camp_view": camp_view,
         "has_data": bool(known), "party_rows": rows, "known_rows": known, "unknown_row": unknown,
         "coverage": coverage, "seat_parties": seat_parties, "matrix_districts": matrix_districts,
-        "seats_chart_json": bar(seat_parties, "seats", "Seats", "#1b5e20"),
+        # each party's bar in the colour of its winners' camp (as in the camps section)
+        "seats_chart_json": bar(seat_parties, "seats", "Seats",
+                                lambda r: CAMP_SECTION_COLORS.get(r["seat_camp"], CAMP_SECTION_COLORS[""])[0]),
         "votes_chart_json": bar(vote_parties, "votes", "Votes", "#3f51b5"),
     }
 

@@ -6,8 +6,10 @@ Camps in the file: "Sovereignty" (stored as 14 آذار), "Pro-resistance"
 in today. A party cell that is not a party ("متوفي", deceased) leaves the
 current party as it is.
 
-Run it last, after import_parties.py and import_camps.py, which would
-otherwise overwrite these values. Losing candidates are not touched. Usage:
+Run it after import_parties.py and import_camps.py, which would otherwise
+overwrite these values. It then runs split_independents.py, so "مستقل" in the
+file becomes مستقل/سيادي, مستقل/ممانعة or مستقل/حيادي by camp. Losing
+candidates are not touched here. Usage:
 
     PYTHONIOENCODING=utf-8 python migrations/import_winners_2022.py [--dry-run]
 """
@@ -61,7 +63,9 @@ def main(dry_run):
     for k, (name, camp, party) in wanted.items():
         w = by_key[k]
         new_party = party or w.party
-        if (new_party, camp) != (w.party, w.camp):
+        # "مستقل" in the file and a split label in the database are the same thing
+        same_party = new_party == w.party or (new_party == "مستقل" and str(w.party).startswith("مستقل/"))
+        if not same_party or camp != w.camp:
             changed += 1
             print(f"{w.district_code} {w.member}: party {w.party} -> {new_party}; camp {w.camp} -> {camp}")
         updates.append({"cid": w.candidate_id, "party": new_party, "camp": camp,
@@ -77,6 +81,9 @@ def main(dry_run):
     for u in updates:
         counts[u["camp"] or "neutral"] = counts.get(u["camp"] or "neutral", 0) + 1
     print(f"{len(updates)} winners, {changed} changed{' (dry run)' if dry_run else ''} | {counts}")
+    if not dry_run:
+        import split_independents
+        split_independents.main(dry_run=False)
 
 
 if __name__ == "__main__":
