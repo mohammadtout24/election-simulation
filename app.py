@@ -582,14 +582,14 @@ def region_shape_svg(geometry, fill, dots=None, box=SHAPE_BOX, pad=6):
 # Camps are stored as "14 آذار" / "8 آذار" and shown under these names.
 CAMP_NAMES = {"14 آذار": "Sovereignty", "8 آذار": "Pro-resistance", "": "Neutral"}
 # The map keeps white and grey.
-CAMP_MAP_COLORS = {"14 آذار": "#FFFFFF", "8 آذار": "#8A8A8A"}
+CAMP_MAP_COLORS = {"14 آذار": "#FFFFFF", "8 آذار": "#5C5C5C", "": "#BDBDBD"}  # white, dark grey, light grey
 # Parties page (camps section, seats chart, camp badges):
 # (fill, text on white, text on the fill). Yellow text would not read on white,
 # so Pro-resistance's numbers use a dark gold; Sovereignty is the seats chart's green.
 CAMP_SECTION_COLORS = {"8 آذار": ("#FDD835", "#9A7B00", "#212529"),
                        "14 آذار": ("#1B5E20", "#1B5E20", "#FFFFFF"),
                        "": ("#9E9E9E", "#9E9E9E", "#FFFFFF")}
-CAMP_ACCENT = {"14 آذار": "#90A4AE", "8 آذار": "#616161"}  # tooltip border (white would not show)
+CAMP_ACCENT = {"14 آذار": "#90A4AE", "8 آذار": "#424242", "": "#9E9E9E"}  # tooltip border (white would not show)
 
 
 def camp_name(camp) -> str:
@@ -598,32 +598,51 @@ def camp_name(camp) -> str:
 
 
 def map_camp_majority(regions, selected_year):
-    """{slug: {camp, color, seats, votes}}: the camp (8 or 14 March) that won
-    more seats in the area's electoral district; a tie in seats goes to the
-    camp with more votes. Camps come from migrations/import_camps.py."""
+    """{slug: {camp, color, seats, votes, tie}}: the camp (8 March, 14 March or ""
+    for neutral) with the most winners in the map area itself: winners are
+    placed by the qada of their seat, as the dots are (map_winner_dots). A tie
+    in seats takes the camp of the whole electoral district. Camps come from
+    migrations/import_camps.py and migrations/import_winners_2022.py."""
     by_file, result = {}, {}
     for region in regions:
         file_id = region["files"].get(selected_year)
         if file_id:
-            by_file.setdefault(file_id, []).append(region["slug"])
-    for file_id, slugs in by_file.items():
+            by_file.setdefault(file_id, []).append(region)
+    for file_id, file_regions in by_file.items():
         df = get_candidates_df(file_id)
         if df is None or df.empty:
             continue
         camp_map = get_camp_map(file_id)
-        seats = {"8 آذار": 0, "14 آذار": 0}
-        votes = {"8 آذار": 0, "14 آذار": 0}
-        for cid, v, won in zip(df["CANDIDATE_ID"], df["VOTES"], df["IS_WINNER"]):
-            camp = camp_map.get(str(cid), ("", ""))[0]
-            if camp in seats:
-                votes[camp] += int(v)
-                seats[camp] += int(bool(won))
-        if not any(votes.values()):
-            continue
-        camp = max(seats, key=lambda k: (seats[k], votes[k]))
-        for slug in slugs:
-            result[slug] = {"camp": camp, "color": CAMP_MAP_COLORS[camp], "seats": seats, "votes": votes,
-                            "tie": seats["8 آذار"] == seats["14 آذار"]}
+        df = df.assign(CAMP=[camp_map.get(str(c), ("", ""))[0] or "" for c in df["CANDIDATE_ID"]],
+                       QADA=df["DISTRICT"].map(_nrm))
+        if not df["CAMP"].isin(["8 آذار", "14 آذار"]).any():
+            continue  # no camps recorded for this election
+
+        def tally(rows):
+            seats = {"8 آذار": 0, "14 آذار": 0, "": 0}
+            votes = {"8 آذار": 0, "14 آذار": 0, "": 0}
+            for camp, v, won in zip(rows["CAMP"], rows["VOTES"], rows["IS_WINNER"]):
+                if camp in seats:
+                    votes[camp] += int(v)
+                    seats[camp] += int(bool(won))
+            # a seat tie never goes to neutral, whose votes include every unaffiliated loser
+            leader = max(seats, key=lambda k: (seats[k], k != "", votes[k]))
+            tie = sum(1 for k in seats if seats[k] == seats[leader]) > 1
+            return seats, votes, leader, tie
+
+        district_camp = tally(df)[2]
+        for region in file_regions:
+            slug = region["slug"]
+            qadas = {_nrm(q) for q in SLUG_QADAS.get(slug, [])}
+            here = df[df["QADA"].isin(qadas)] if qadas else df
+            if len(file_regions) == 1 and not here["IS_WINNER"].any():
+                here = df  # same fallback as the dots
+            seats, votes, camp, tie = tally(here)
+            if not any(seats.values()):
+                continue
+            if tie:
+                camp = district_camp  # a tie in the area: colour of the whole district
+            result[slug] = {"camp": camp, "color": CAMP_MAP_COLORS[camp], "seats": seats, "votes": votes, "tie": tie}
     return result
 
 
@@ -861,11 +880,12 @@ def create_interactive_map(regions, selected_year, top_parties=None, camps=None,
         top = top_parties.get(slug)
         camp = camps.get(slug)
         if camp:
-            s8, s14 = camp["seats"]["8 آذار"], camp["seats"]["14 آذار"]
-            note = " · tie, decided by votes" if camp["tie"] else ""
+            s8, s14, sn = camp["seats"]["8 آذار"], camp["seats"]["14 آذار"], camp["seats"][""]
+            note = " · tie, so the district's majority" if camp["tie"] else ""
             html += (f"<div class='mt-party'><span class='mt-dot' style='background:{camp['color']};"
                      f"border:1px solid #555'></span><span class='mt-party-name'>Majority: {camp_name(camp['camp'])}</span></div>"
-                     f"<div class='mt-share'>Seats: Pro-resistance = {s8} · Sovereignty = {s14}{note}</div>")
+                     f"<div class='mt-share'>Seats here: Pro-resistance = {s8} · Sovereignty = {s14}"
+                     f"{f' · Neutral = {sn}' if sn else ''}{note}</div>")
         if top:
             html += (f"<div class='mt-party'><span class='mt-dot' style='background:{top['color']}'></span>"
                      f"<span class='mt-party-name'>{top['party']}</span></div>"
@@ -2184,7 +2204,7 @@ def index():
     camps = map_camp_majority(map_regions, selected_year)
     map_legend = [{"camp": camp_name(camp), "color": color,
                    "areas": sum(1 for c in camps.values() if c["camp"] == camp)}
-                  for camp, color in (("14 آذار", CAMP_MAP_COLORS["14 آذار"]), ("8 آذار", CAMP_MAP_COLORS["8 آذار"]))]
+                  for camp, color in CAMP_MAP_COLORS.items()]
 
     dots = map_winner_dots(map_regions, selected_year)
     dot_legend = {}

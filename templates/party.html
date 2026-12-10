@@ -35,7 +35,7 @@
     <div class="alert alert-warning">This party has no recorded candidates in the {{ year }} election.</div>
     {% endif %}
     <div class="row g-3 mb-4 text-center">
-        <div class="col-6 col-md-3"><div class="card summary-card p-3"><div class="metric">{{ "{:,}".format(total_votes) }}</div><div class="text-muted small">Total votes</div></div></div>
+        <div class="col-6 col-md-3"><div class="card summary-card p-3"><div class="metric">{{ "{:,}".format(candidates | selectattr('is_winner') | sum(attribute='votes')) }}</div><div class="text-muted small">Winners' votes</div></div></div>
         <div class="col-6 col-md-3"><div class="card summary-card p-3"><div class="metric">{{ seats }}</div><div class="text-muted small">Seats won</div></div></div>
         <div class="col-6 col-md-3"><div class="card summary-card p-3"><div class="metric">{{ candidates|length }}</div><div class="text-muted small">Candidates</div></div></div>
         <div class="col-6 col-md-3"><div class="card summary-card p-3"><div class="metric">{{ districts|length }}</div><div class="text-muted small">Districts contested</div></div></div>
