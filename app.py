@@ -33,6 +33,14 @@ def norm_place(value) -> str:
 app = Flask(__name__)
 
 
+@app.before_request
+def cheap_head_check():
+    """HEAD requests (uptime/health checks) get an empty 200 instead of building the
+    whole page: the map page takes seconds to render and the checks repeat every second."""
+    if request.method == "HEAD":
+        return "", 200
+
+
 @app.after_request
 def gzip_response(response):
     """Compress large text pages (the map page is several MB of shapes) when
