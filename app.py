@@ -2649,6 +2649,7 @@ def build_parties_payload(year: str):
         rows.append({
             "name": name, "is_unknown": name == UNKNOWN,
             "candidates": e["candidates"], "votes": e["votes"], "seats": e["seats"],
+            "winner_votes": sum(w["votes"] for w in e["winners"]),
             "vote_share": round(e["votes"] / totals["votes"] * 100, 2) if totals["votes"] else 0.0,
             "seat_share": round(e["seats"] / totals["seats"] * 100, 1) if totals["seats"] else 0.0,
             "win_rate": round(e["seats"] / e["candidates"] * 100, 1) if e["candidates"] else 0.0,
@@ -2700,7 +2701,8 @@ def build_parties_payload(year: str):
         return json.dumps(fig, cls=plotly.utils.PlotlyJSONEncoder)
 
     seat_parties = [r for r in known if r["seats"] > 0]
-    vote_parties = sorted(known, key=lambda r: -r["votes"])[:15]
+    # votes of the winners only (a party's losing candidates are not counted)
+    vote_parties = sorted((r for r in known if r["winner_votes"] > 0), key=lambda r: -r["winner_votes"])[:15]
     matrix_districts = [d for d in district_labels if any(r["districts"].get(d, {}).get("seats") for r in seat_parties)]
 
     camp_rows = []
@@ -2731,7 +2733,7 @@ def build_parties_payload(year: str):
         # each party's bar in the colour of its winners' camp (as in the camps section)
         "seats_chart_json": bar(seat_parties, "seats", "Seats",
                                 lambda r: CAMP_SECTION_COLORS.get(r["seat_camp"], CAMP_SECTION_COLORS[""])[0]),
-        "votes_chart_json": bar(vote_parties, "votes", "Votes", "#3f51b5"),
+        "votes_chart_json": bar(vote_parties, "winner_votes", "Winners' votes", "#3f51b5"),
     }
 
 
