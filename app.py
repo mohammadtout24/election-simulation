@@ -765,6 +765,35 @@ def map_winner_dots(regions, selected_year):
     return dots, area_dots
 
 
+AREA_BORDER_WIDTH, AREA_BORDER_COLOR = 0.8, "#8C8C8C"  # between areas of the same district
+DISTRICT_BORDER_WIDTH, DISTRICT_BORDER_COLOR = 2.6, "#000000"  # around each electoral district
+
+
+def district_outlines(gdf):
+    """(lon, lat) lists, None between rings, tracing the outline of every electoral
+    district: its areas merged into one shape. The areas' shapes do not meet exactly,
+    so they are grown and shrunk back by a small margin to close the slivers between
+    them (otherwise the inner borders would show up as district borders too)."""
+    from shapely.geometry import MultiPolygon, Polygon
+    lon, lat = [], []
+    close = 0.003  # degrees (~300 m)
+    for _, part in gdf.groupby("district_code"):
+        try:
+            shape = part.geometry.buffer(close).union_all().buffer(-close)
+        except Exception as exc:
+            print(f"District outline failed: {exc}")
+            continue
+        polys = [shape] if isinstance(shape, Polygon) else list(getattr(shape, "geoms", []))
+        for poly in polys:
+            if not isinstance(poly, Polygon) or poly.area < 1e-5:
+                continue
+            for ring in (poly.exterior, *poly.interiors):
+                xs, ys = ring.coords.xy
+                lon += list(xs) + [None]
+                lat += list(ys) + [None]
+    return lon, lat
+
+
 def create_interactive_map(regions, selected_year, top_parties=None, camps=None, dots=None):
     if not regions:
         return "{}"
@@ -856,7 +885,8 @@ def create_interactive_map(regions, selected_year, top_parties=None, camps=None,
             "Data Available": True,
         },
     )
-    fig.update_traces(marker_line_width=1, marker_line_color="black")
+    # areas (cities / qadas): thin grey borders; electoral districts: thick outline below
+    fig.update_traces(marker_line_width=AREA_BORDER_WIDTH, marker_line_color=AREA_BORDER_COLOR)
 
     # Tooltip content (rendered by the page as an HTML card, not Plotly's label).
     # One trace per map area: px.choropleth splits traces by colour key.
@@ -904,6 +934,13 @@ def create_interactive_map(regions, selected_year, top_parties=None, camps=None,
         trace.customdata = [[hover_html(slug), accent]] * len(trace.locations)
         trace.hovertemplate = None
         trace.hoverinfo = "none"
+
+    lon, lat = district_outlines(gdf)
+    if lon:
+        fig.add_trace(go.Scattergeo(
+            lon=lon, lat=lat, mode="lines", line=dict(width=DISTRICT_BORDER_WIDTH, color=DISTRICT_BORDER_COLOR),
+            hoverinfo="skip", showlegend=False,
+        ))
 
     on_map = [d for d in all_dots if d["on_map"]]
     if on_map:
